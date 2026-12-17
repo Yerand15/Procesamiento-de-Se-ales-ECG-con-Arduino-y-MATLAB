@@ -1,0 +1,186 @@
+%% 1. Conexión serial y captura desde Arduino UNO
+clear; clc; close all;
+
+% Limpia cualquier conexión serial previa retenida en memoria
+if ~isempty(serialportfind)
+    delete(serialportfind);
+end
+
+puerto = "COM3"; % Verifica que coincida con el puerto asignado a tu Arduino
+s = serialport(puerto, 115200);
+configureTerminator(s, "CR/LF");
+cleanupObj = onCleanup(@() delete(s));
+
+pause(2.5);   % Espera a que el Arduino UNO salga del auto-reset por DTR
+flush(s);
+readline(s);  % Descarta la primera línea incompleta tras limpiar el búfer
+
+numMuestras = 6000; % ~7.6 segundos de grabación a 785 Hz
+rawECG = zeros(numMuestras, 1);
+
+disp("Capturando señal ECG (mantén los electrodos quietos)...");
+tic;
+for k = 1:numMuestras
+    val = str2double(readline(s));
+    if ~isnan(val)
+        rawECG(k) = val;
+    end
+end
+tiempoCaptura = toc;
+Fs = numMuestras / tiempoCaptura; % Frecuencia de muestreo real medida
+clear cleanupObj s;
+fprintf("Captura lista en %.2f s (Fs real = %.1f Hz)\n", tiempoCaptura, Fs);
+
+% Verificación de saturación en el ADC del Arduino (0 o 1023)
+porcentajeSaturado = 100 * sum(rawECG <= 2 | rawECG >= 1021) / numMuestras;
+if porcentajeSaturado > 5
+    warning("La señal saturó el ADC el %.1f%% del tiempo. Desconecta el cargador de la laptop o revisa GND.", porcentajeSaturado);
+end
+
+%% 2. Limpieza Avanzada (Doble Notch 60/120 Hz + LPF 40 Hz + Baseline Removal)
+ecgCentrada = rawECG - median(rawECG);
+maxAbs = max(abs(ecgCentrada));
+if maxAbs == 0
+    error("La señal capturada es constante (0). Revisa la conexión del pin A0.");
+end
+ecgNorm = ecgCentrada / maxAbs;
+
+% A) Doble Filtro Notch IIR de fase cero (60 Hz fundamental + 120 Hz segundo armónico)
+r = 0.92;
+for fNotch = [60, 120]
+    w0 = 2 * pi * (fNotch / Fs);
+    bN = [1, -2*cos(w0), 1];
+    aN = [1, -2*r*cos(w0), r^2];
+    ecgNorm = flipud(filter(bN, aN, flipud(filter(bN, aN, ecgNorm))));
+end
+
+% B) Filtro Pasa-Bajas FIR a 40 Hz (elimina ruido muscular EMG)
+N = 256;
+n = (-N/2 : N/2)';
+fcLow = 35 / Fs;
+xL = 2 * fcLow * n;
+hL = sin(pi * xL) ./ (pi * xL);
+hL(n == 0) = 1;
+ventana = 0.54 - 0.46 * cos(2 * pi * (0:N)' / N);
+bLPF = (2 * fcLow * hL) .* ventana;
+bLPF = bLPF / sum(bLPF);
+ecgLPF = conv(ecgNorm, bLPF, 'same');
+
+% C) Eliminación de deriva de línea base por doble mediana móvil (preserva ondas P y T)
+lineaBase = movmedian(movmedian(ecgLPF, round(0.18 * Fs)), round(0.55 * Fs));
+ecgFiltrada = ecgLPF - lineaBase;
+ecgFiltrada = ecgFiltrada / max(abs(ecgFiltrada));
+
+t = (0:numMuestras-1) / Fs;
+
+%% 3. Detector Adaptativo de Picos R (Pan-Tompkins con Umbral Dinámico)
+derivada = [0; diff(ecgFiltrada)];
+energiaQRS = derivada .^ 2;
+winInt = round(0.10 * Fs); % Ventana de integración de 100 ms
+envolvente = conv(energiaQRS, ones(winInt, 1) / winInt, 'same');
+
+% Inicialización adaptativa usando los primeros 2 segundos
+muestrasInit = min(numMuestras, round(2 * Fs));
+SPKI = 0.5 * max(envolvente(1:muestrasInit)); % Nivel estimado de señal QRS
+NPKI = 0.1 * mean(envolvente(1:muestrasInit)); % Nivel estimado de ruido
+umbral = NPKI + 0.25 * (SPKI - NPKI);
+
+minDist = round(0.32 * Fs); % Periodo refractario fisiológico (320 ms)
+locsEnvolvente = [];
+ultimoPico = -minDist;
+
+for k = 2:(numMuestras - 1)
+    if envolvente(k) >= envolvente(k-1) && envolvente(k) >= envolvente(k+1)
+        if (k - ultimoPico) >= minDist
+            if envolvente(k) > umbral
+                locsEnvolvente(end+1, 1) = k; %#ok<SAGROW>
+                SPKI = 0.125 * envolvente(k) + 0.875 * SPKI;
+                ultimoPico = k;
+            else
+                NPKI = 0.125 * envolvente(k) + 0.875 * NPKI;
+            end
+            umbral = NPKI + 0.25 * (SPKI - NPKI);
+        end
+    end
+end
+
+% Refinamiento exacto sobre el vértice del Pico R y detección de ondas Q y S
+locsR = zeros(size(locsEnvolvente));
+picosR = zeros(size(locsEnvolvente));
+locsQ = zeros(size(locsEnvolvente));
+locsS = zeros(size(locsEnvolvente));
+radioR = round(0.06 * Fs);
+radioQS = round(0.05 * Fs);
+
+for i = 1:length(locsEnvolvente)
+    iniR = max(1, locsEnvolvente(i) - radioR);
+    finR = min(numMuestras, locsEnvolvente(i) + radioR);
+    [picosR(i), idxRel] = max(ecgFiltrada(iniR:finR));
+    locsR(i) = iniR + idxRel - 1;
+    
+    % Busca valle Q antes de R y valle S después de R
+    iniQ = max(1, locsR(i) - radioQS);
+    [~, idxQ] = min(ecgFiltrada(iniQ:locsR(i)));
+    locsQ(i) = iniQ + idxQ - 1;
+    
+    finS = min(numMuestras, locsR(i) + radioQS);
+    [~, idxS] = min(ecgFiltrada(locsR(i):finS));
+    locsS(i) = locsR(i) + idxS - 1;
+end
+
+%% 4. Cálculo Clínico de BPM, Intervalos RR, Variabilidad (HRV) y Gráficas
+if length(locsR) < 2
+    warning("Se detectaron menos de 2 latidos. Revisa el contacto de los electrodos.");
+    rrValidos = NaN;
+    bpmInst = NaN;
+    avgHR = NaN;
+    sdnn = NaN;
+    duracionQRS_ms = NaN;
+else
+    rrRaw = diff(locsR) / Fs;
+    % Filtra intervalos RR fisiológicos (0.30 s a 1.60 s -> 37.5 a 200 BPM)
+    rrValidos = rrRaw(rrRaw >= 0.30 & rrRaw <= 1.60);
+    if isempty(rrValidos)
+        rrValidos = rrRaw;
+    end
+    bpmInst = 60 ./ rrValidos;
+    avgHR = mean(bpmInst);
+    sdnn = std(rrValidos) * 1000; % Variabilidad RR en milisegundos (SDNN)
+    duracionQRS_ms = mean((locsS - locsQ) / Fs) * 1000;
+end
+
+fprintf('Latidos válidos detectados: %d\n', length(locsR));
+fprintf('Frecuencia Cardíaca Promedio: %.1f BPM\n', avgHR);
+fprintf('Intervalo RR promedio: %.3f s (SDNN: %.1f ms)\n', mean(rrValidos), sdnn);
+fprintf('Duración promedio complejo QRS: %.1f ms\n', duracionQRS_ms);
+
+figure('Name', 'Análisis Morfológico ECG', 'Color', 'w');
+subplot(2,1,1);
+plot(t, ecgNorm, 'b');
+title('Señal ECG Cruda Normalizada');
+xlabel('Tiempo (s)'); ylabel('Amplitud Norm.'); grid on;
+
+subplot(2,1,2);
+plot(t, ecgFiltrada, 'b', 'LineWidth', 1.2); hold on;
+if ~isempty(locsR)
+    plot(t(locsR), picosR, 'r^', 'MarkerFaceColor', 'r', 'MarkerSize', 7);
+    plot(t(locsQ), ecgFiltrada(locsQ), 'ko', 'MarkerSize', 5);
+    plot(t(locsS), ecgFiltrada(locsS), 'gs', 'MarkerFaceColor', 'g', 'MarkerSize', 5);
+end
+title(sprintf('ECG Limpio + Detección Q-R-S | FC: %.1f BPM | RR: %.3f s', avgHR, mean(rrValidos)));
+xlabel('Tiempo (s)'); ylabel('Amplitud Norm.');
+legend('ECG Filtrado', 'Pico R', 'Onda Q', 'Onda S'); grid on;
+
+%% 5. Generación de Reporte Clínico en Texto
+fid = fopen('Reporte_ECG.txt', 'w');
+fprintf(fid, '=== REPORTE DE MONITOREO ECG ===\n');
+fprintf(fid, 'Frecuencia de muestreo real:   %.2f Hz\n', Fs);
+fprintf(fid, 'Complejos QRS detectados:      %d\n', length(locsR));
+fprintf(fid, 'FC Promedio (Avg_HR):          %.2f BPM\n', avgHR);
+fprintf(fid, 'FC Maxima (Max_HR):            %.2f BPM\n', max(bpmInst));
+fprintf(fid, 'FC Minima (Min_HR):            %.2f BPM\n', min(bpmInst));
+fprintf(fid, 'Intervalo RR Promedio:         %.3f s\n', mean(rrValidos));
+fprintf(fid, 'Variabilidad RR (SDNN):        %.2f ms\n', sdnn);
+fprintf(fid, 'Duracion Promedio QRS:         %.2f ms\n', duracionQRS_ms);
+fclose(fid);
+disp("Reporte guardado en Reporte_ECG.txt");
