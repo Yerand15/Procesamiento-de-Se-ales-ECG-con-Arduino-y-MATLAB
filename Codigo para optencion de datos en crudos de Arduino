@@ -1,0 +1,16 @@
+const int pinECG = A0;
+const unsigned long PERIODO_MUESTREO_US = 1274; // ~785 Hz
+unsigned long tiempoAnteriorMuestra = 0;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(pinECG, INPUT);
+}
+
+void loop() {
+  unsigned long tiempoActualUs = micros();
+  if (tiempoActualUs - tiempoAnteriorMuestra >= PERIODO_MUESTREO_US) {
+    tiempoAnteriorMuestra = tiempoActualUs;
+    Serial.println(analogRead(pinECG));
+  }
+}      
